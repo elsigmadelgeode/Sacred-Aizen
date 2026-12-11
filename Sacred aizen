@@ -1,0 +1,411 @@
+--====================================================================
+--   SILENT AIM + OBSIDIAN UI (full build)
+--====================================================================
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UIS               = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace         = game:GetService("Workspace")
+local CoreGui           = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+local cam    = Workspace.CurrentCamera
+
+--====================================================================
+--   LOAD OBSIDIAN (con fallback de URLs)
+--====================================================================
+local Obsidian
+do
+    local urls = {
+        "https://raw.githubusercontent.com/Bunny-Aim/Obsidian/main/Obsidian.lua",
+        "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/Obsidian.lua",
+    }
+    for _, url in ipairs(urls) do
+        local ok, res = pcall(function() return loadstring(game:HttpGet(url))() end)
+        if ok and type(res) == "table" then Obsidian = res break end
+    end
+    if not Obsidian then
+        return warn("[SilentAim] No se pudo cargar Obsidian. Reemplazá la URL por la de tu fork.")
+    end
+end
+
+--====================================================================
+--   CONFIG
+--====================================================================
+local Config = {
+    SilentAim     = false,
+    FOV           = 150,
+    MaxDistance   = 500,
+    TargetPart    = "Head",
+    TargetPlayers = true,
+    TargetMobs    = true,
+    TeamCheck     = true,
+    PvPCheck      = false,
+    SafeZoneCheck = false,
+    WallCheck     = false,
+    AllowM1       = true,
+    AllowSkills   = true,
+    AllowedSlots  = { Z=true, X=true, C=true, V=true, F=true },
+    ShowFOV       = true,
+    RainbowESP    = false,
+    Blacklist     = {},
+}
+
+local activeSkillKey         = nil
+local isM1Pressed            = false
+local currentSilentAimTarget = nil
+
+--====================================================================
+--   HELPERS
+--====================================================================
+local function IsBlacklisted(p) return Config.Blacklist[p.Name] == true end
+local function ReadPvPState(_p) return true  end
+local function InSafeZone(_p)   return false end
+local function IsSameTeam(a, b)
+    return a.Team ~= nil and b.Team ~= nil and a.Team == b.Team
+end
+
+local function GetTargetPart(char)
+    return char:FindFirstChild(Config.TargetPart)
+        or char:FindFirstChild("HumanoidRootPart")
+        or char:FindFirstChild("Head")
+end
+
+--====================================================================
+--   TARGET SELECTION (FOV real en pantalla)
+--====================================================================
+local function GetClosestTargetToCenter()
+    if not cam then return nil end
+    local screenCenter = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local camPos       = cam.CFrame.Position
+    local bestPart, bestDist = nil, Config.FOV
+
+    local function check(char)
+        if not char or char == player.Character then return end
+
+        local p = Players:GetPlayerFromCharacter(char)
+        if p then
+            if p == player                                      then return end
+            if IsBlacklisted(p)                                 then return end
+            if Config.TeamCheck and IsSameTeam(p, player)       then return end
+            if Config.PvPCheck and not ReadPvPState(p)          then return end
+            if Config.SafeZoneCheck and InSafeZone(p)           then return end
+        end
+
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return end
+
+        local part = GetTargetPart(char)
+        if not part then return end
+
+        local sv, onScreen = cam:WorldToViewportPoint(part.Position)
+        if not onScreen or sv.Z <= 0 then return end
+
+        local d = (Vector2.new(sv.X, sv.Y) - screenCenter).Magnitude
+        if d > bestDist then return end
+        if (part.Position - camPos).Magnitude > Config.MaxDistance then return end
+
+        if Config.WallCheck then
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.FilterDescendantsInstances = { player.Character, cam }
+            local res = Workspace:Raycast(camPos, part.Position - camPos, rp)
+            if res and not res.Instance:IsDescendantOf(char) then return end
+        end
+
+        bestDist = d
+        bestPart = part
+    end
+
+    if Config.TargetPlayers then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= player then check(p.Character) end
+        end
+    end
+
+    if Config.TargetMobs then
+        local enemies = Workspace:FindFirstChild("Enemies")
+        if enemies then
+            for _, e in ipairs(enemies:GetChildren()) do
+                if not Players:GetPlayerFromCharacter(e) then check(e) end
+            end
+        end
+        for _, obj in ipairs(Workspace:GetChildren()) do
+            if obj:IsA("Model") and obj ~= player.Character
+               and obj:FindFirstChildOfClass("Humanoid")
+               and not Players:GetPlayerFromCharacter(obj) then
+                check(obj)
+            end
+        end
+    end
+
+    return bestPart
+end
+
+--====================================================================
+--   GATING (M1 + slot)
+--====================================================================
+local function ShouldSilentAim()
+    if not Config.SilentAim       then return false end
+    if not currentSilentAimTarget then return false end
+    if isM1Pressed and not Config.AllowM1    then return false end
+    if activeSkillKey then
+        if not Config.AllowSkills                then return false end
+        if not Config.AllowedSlots[activeSkillKey] then return false end
+    end
+    return true
+end
+
+--====================================================================
+--   MOUSE HOOK (Hit + Target + UnitRay)
+--====================================================================
+local hookOK = false
+do
+    local mm = ReplicatedStorage:FindFirstChild("Mouse")
+    if mm then
+        local MouseModule
+        if pcall(function() MouseModule = require(mm) end)
+           and typeof(MouseModule) == "table" then
+            hookOK = pcall(function()
+                local realHit     = rawget(MouseModule, "Hit")
+                local realTarget  = rawget(MouseModule, "Target")
+                local realUnitRay = rawget(MouseModule, "UnitRay")
+
+                local mmt = getrawmetatable(MouseModule)
+                if mmt then setreadonly(mmt, false)
+                else mmt = {}; setmetatable(MouseModule, mmt) end
+
+                rawset(MouseModule, "Hit", nil)
+                rawset(MouseModule, "Target", nil)
+                rawset(MouseModule, "UnitRay", nil)
+
+                mmt.__index = function(_self, key)
+                    if key == "Hit" then
+                        if ShouldSilentAim() then
+                            local camPos = cam.CFrame.Position
+                            local tPos   = currentSilentAimTarget.Position
+                            local dir    = (tPos - camPos).Unit
+                            return CFrame.lookAt(tPos, tPos + dir)
+                        end
+                        return realHit
+                    elseif key == "Target" then
+                        if ShouldSilentAim() then return currentSilentAimTarget end
+                        return realTarget
+                    elseif key == "UnitRay" then
+                        if ShouldSilentAim() then
+                            local camPos = cam.CFrame.Position
+                            local tPos   = currentSilentAimTarget.Position
+                            return Ray.new(camPos, (tPos - camPos).Unit)
+                        end
+                        return realUnitRay
+                    end
+                end
+
+                mmt.__newindex = function(_self, key, value)
+                    if key == "Hit" then realHit = value
+                    elseif key == "Target" then realTarget = value
+                    elseif key == "UnitRay" then realUnitRay = value
+                    else rawset(_self, key, value) end
+                end
+
+                setreadonly(mmt, true)
+            end)
+        end
+    end
+end
+
+--====================================================================
+--   INPUT (M1 + slots)
+--====================================================================
+local skillKeys = {
+    [Enum.KeyCode.Z]="Z", [Enum.KeyCode.X]="X", [Enum.KeyCode.C]="C",
+    [Enum.KeyCode.V]="V", [Enum.KeyCode.F]="F",
+}
+UIS.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then
+        isM1Pressed = true
+    end
+    if skillKeys[input.KeyCode] then activeSkillKey = skillKeys[input.KeyCode] end
+end)
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then
+        isM1Pressed = false
+    end
+    if skillKeys[input.KeyCode] and activeSkillKey == skillKeys[input.KeyCode] then
+        activeSkillKey = nil
+    end
+end)
+
+--====================================================================
+--   FOV CIRCLE
+--====================================================================
+local FOVCircle
+do
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "SilentAimFOV"; sg.IgnoreGuiInset = true; sg.ResetOnSpawn = false
+    pcall(function() sg.Parent = CoreGui end)
+    if not sg.Parent then sg.Parent = player:WaitForChild("PlayerGui") end
+
+    FOVCircle = Instance.new("Frame")
+    FOVCircle.BackgroundTransparency = 1
+    FOVCircle.BorderSizePixel = 0
+    FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+    FOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
+    FOVCircle.Visible  = false
+    FOVCircle.Parent   = sg
+    Instance.new("UICorner", FOVCircle).CornerRadius = UDim.new(1, 0)
+    local st = Instance.new("UIStroke", FOVCircle)
+    st.Thickness = 1.5
+    st.Color     = Color3.fromRGB(200, 200, 255)
+    st.Transparency = 0.35
+end
+
+--====================================================================
+--   RAINBOW ESP
+--====================================================================
+local activeHighlight
+local function UpdateRainbowESP(targetChar)
+    if not Config.RainbowESP or not targetChar then
+        if activeHighlight then activeHighlight:Destroy(); activeHighlight = nil end
+        return
+    end
+    if not activeHighlight or activeHighlight.Parent ~= targetChar then
+        if activeHighlight then activeHighlight:Destroy() end
+        activeHighlight = Instance.new("Highlight")
+        activeHighlight.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop
+        activeHighlight.FillTransparency    = 0.3
+        activeHighlight.OutlineTransparency = 0
+        activeHighlight.Parent              = targetChar
+    end
+    local hue = (tick() * 0.7) % 1
+    activeHighlight.FillColor    = Color3.fromHSV(hue, 1, 1)
+    activeHighlight.OutlineColor = Color3.fromHSV((hue + 0.25) % 1, 1, 1)
+end
+
+--====================================================================
+--   RENDER LOOP
+--====================================================================
+RunService.RenderStepped:Connect(function()
+    pcall(function()
+        currentSilentAimTarget = GetClosestTargetToCenter()
+
+        FOVCircle.Visible = Config.ShowFOV and Config.SilentAim
+        if FOVCircle.Visible then
+            FOVCircle.Size     = UDim2.fromOffset(Config.FOV * 2, Config.FOV * 2)
+            FOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
+        end
+
+        if Config.RainbowESP and currentSilentAimTarget and currentSilentAimTarget.Parent then
+            UpdateRainbowESP(currentSilentAimTarget.Parent)
+        else
+            UpdateRainbowESP(nil)
+        end
+    end)
+end)
+
+--====================================================================
+--   OBSIDIAN UI
+--====================================================================
+local Window = Obsidian:CreateWindow({
+    Title    = "Obsidian",
+    Subtitle = "Silent Aim Build",
+    TabWidth = 160,
+    Size     = UDim2.fromOffset(600, 460),
+    Theme    = "Dark",
+    LockGui  = false,
+})
+
+local Tabs = {
+    Main     = Window:AddTab({ Title = "Aimbot",   Icon = "crosshair" }),
+    Visuals  = Window:AddTab({ Title = "Visuals",  Icon = "eye"       }),
+    Settings = Window:AddTab({ Title = "Settings", Icon = "settings"  }),
+}
+
+-- ---- Aimbot: columna izquierda ----
+local AimGroup = Tabs.Main:AddLeftGroupbox("Silent Aim")
+AimGroup:AddToggle("silent_toggle", {
+    Title = "Enable Silent Aim", Default = false,
+    Callback = function(v) Config.SilentAim = v end,
+})
+AimGroup:AddSlider("fov_slider", {
+    Title = "FOV Radius", Default = 150, Min = 20, Max = 800, Rounding = 0,
+    Callback = function(v) Config.FOV = v end,
+})
+AimGroup:AddSlider("dist_slider", {
+    Title = "Max Distance", Default = 500, Min = 50, Max = 2000, Rounding = 0,
+    Callback = function(v) Config.MaxDistance = v end,
+})
+AimGroup:AddDropdown("target_part", {
+    Title = "Target Part",
+    Values = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" },
+    Default = "Head",
+    Callback = function(v) Config.TargetPart = v end,
+})
+
+-- ---- Aimbot: columna derecha ----
+local FilterGroup = Tabs.Main:AddRightGroupbox("Filters")
+FilterGroup:AddToggle("tgt_players", { Title = "Target Players",   Default = true,
+    Callback = function(v) Config.TargetPlayers = v end })
+FilterGroup:AddToggle("tgt_mobs",    { Title = "Target Mobs",      Default = true,
+    Callback = function(v) Config.TargetMobs    = v end })
+FilterGroup:AddToggle("team_check",  { Title = "Team Check",       Default = true,
+    Callback = function(v) Config.TeamCheck     = v end })
+FilterGroup:AddToggle("pvp_check",   { Title = "PvP Check",        Default = false,
+    Callback = function(v) Config.PvPCheck      = v end })
+FilterGroup:AddToggle("safe_check",  { Title = "Safe Zone Check",  Default = false,
+    Callback = function(v) Config.SafeZoneCheck = v end })
+FilterGroup:AddToggle("wall_check",  { Title = "Wall Check",       Default = false,
+    Callback = function(v) Config.WallCheck     = v end })
+
+-- ---- Gating por input ----
+local GateGroup = Tabs.Main:AddLeftGroupbox("Input Gating")
+GateGroup:AddToggle("allow_m1",     { Title = "Allow M1",     Default = true,
+    Callback = function(v) Config.AllowM1     = v end })
+GateGroup:AddToggle("allow_skills", { Title = "Allow Skills", Default = true,
+    Callback = function(v) Config.AllowSkills = v end })
+for _, k in ipairs({ "Z", "X", "C", "V", "F" }) do
+    GateGroup:AddToggle("slot_" .. k, {
+        Title = "Slot " .. k, Default = true,
+        Callback = function(v) Config.AllowedSlots[k] = v end,
+    })
+end
+
+-- ---- Visuals ----
+local VisGroup = Tabs.Visuals:AddLeftGroupbox("ESP")
+VisGroup:AddToggle("show_fov",    { Title = "Show FOV Circle",    Default = true,
+    Callback = function(v) Config.ShowFOV    = v end })
+VisGroup:AddToggle("rainbow_esp", { Title = "Rainbow Target ESP", Default = false,
+    Callback = function(v) Config.RainbowESP = v end })
+
+-- ---- Settings ----
+local SetGroup = Tabs.Settings:AddLeftGroupbox("System")
+SetGroup:AddLabel("Mouse Hook: " .. (hookOK and "OK ✅" or "FAILED ❌"))
+SetGroup:AddLabel("Usa RightShift para ocultar/mostrar la UI")
+SetGroup:AddButton({
+    Title = "Clear Blacklist",
+    Callback = function()
+        for k in pairs(Config.Blacklist) do Config.Blacklist[k] = nil end
+    end,
+})
+SetGroup:AddButton({
+    Title = "Destroy UI + FOV",
+    Callback = function()
+        if FOVCircle and FOVCircle.Parent then FOVCircle.Parent:Destroy() end
+        pcall(function() Obsidian:Destroy() end)
+    end,
+})
+
+--====================================================================
+--   TOGGLE UI (RightShift)
+--====================================================================
+UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        pcall(function() Obsidian:Toggle() end)
+    end
+end)
+
+print("[SilentAim] Cargado. Mouse Hook:", hookOK)
